@@ -1499,8 +1499,11 @@ export class TradingBotService implements OnModuleInit {
         });
         if (opened) {
           this.lastTradeOpenedAt.set(cooldownKey, Date.now());
+          const srTag = sig.decisionSR
+            ? ` | ${sig.decisionSR.type === 'SUPPORT' ? 'Soporte' : 'Resistencia'} 15D @ ${sig.decisionSR.price} (${sig.decisionSR.touches} toques, hace ${sig.decisionSR.daysAgo}d)`
+            : '';
           this.logger.log(
-            `🎯 [AUTO-TRADE DASHBOARD · SPIKE RADAR ≥85%] ${sig.symbol} ${direction} @ ${sig.currentPrice} (Score: ${score}%) enviado a MT5 sin marcar SL/TP.`,
+            `🎯 [AUTO-TRADE DASHBOARD · SPIKE RADAR ≥85%] ${sig.symbol} ${direction} @ ${sig.currentPrice} (Score: ${score}%${srTag}) enviado a MT5 sin marcar SL/TP.`,
           );
         }
       }

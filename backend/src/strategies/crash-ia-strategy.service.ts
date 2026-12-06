@@ -133,7 +133,25 @@ export interface CrashIaEvaluation {
   }[];
   timeframeSeconds: number;
   gaps?: CrashIaGapLevel[];
+  isInRetracement?: boolean;
+  decisionSR?: SupportResistance15dLevel | null;
+  srLevels15d?: SupportResistance15dLevel[];
   score?: number;
+}
+
+export interface SupportResistance15dLevel {
+  price: number;
+  type: 'SUPPORT' | 'RESISTANCE';
+  touches: number;
+  strength: 'FUERTE' | 'MODERADO';
+  firstTouchEpoch: number;
+  lastTouchEpoch: number;
+  daysAgo: number;
+  timeStr: string;
+  distToPrice: number;
+  zoneLow: number;
+  zoneHigh: number;
+  inZone: boolean;
 }
 
 export interface SpikeRadarEntry {
@@ -159,6 +177,9 @@ export interface SpikeRadarEntry {
   canSell:             boolean;
   canBuy:              boolean;
   sweepPrice?:         number;  // Extremo de la mecha que barrió la liquidez del OB (base del SL)
+  decisionSource?:     'OB_SWEEP' | 'SR_15D_RETRACEMENT' | 'CONFLUENCIA_OB_SR15D';
+  isInRetracement?:    boolean;
+  decisionSR?:         SupportResistance15dLevel | null;
 }
 
 @Injectable()
@@ -221,10 +242,10 @@ export class CrashIaStrategyService {
     const allDefs = [...CRASH_SYMBOLS, ...BOOM_SYMBOLS];
     const mercado = allDefs.find((s) => s.symbol === sym)?.name || sym;
 
-    // 1. Obtener velas H1 (3600), M5 (300), M15 (900) y M1 (60) de forma secuencial para usar 1 sola conexión del pool
+    // 1. Obtener velas H1 (3600, hasta 15 días = ~360 velas), M5 (300), M15 (900) y M1 (60) de forma secuencial para usar 1 sola conexión del pool
     const m5HistoryCount = 288; // ~24 horas de M5
     const m1HistoryCount = 500; // cubre los OB M5 buscados hasta ~6h40 atras
-    const h1Raw = await this.candlesService.findLatest(sym, 3600, 100);
+    const h1Raw = await this.candlesService.findLatest(sym, 3600, 380);
     const m5Raw = await this.candlesService.findLatest(sym, 300, m5HistoryCount);
     const m15Raw = await this.candlesService.findLatest(sym, 900, 100);
     const m1Raw = await this.candlesService.findLatest(sym, 60, m1HistoryCount);
@@ -290,6 +311,20 @@ export class CrashIaStrategyService {
     // 6. Nivel Estructural H1 (Fractal mayor: resistencia en Crash / soporte en Boom)
     const h1StructuralPrice = this.findH1StructuralLevel(h1Candles, isBoom);
 
+    // 6.1 Soportes y Resistencias hasta 15 días atrás en H1
+    const nowEpoch = m1Candles.length > 0
+      ? Number(m1Candles[m1Candles.length - 1].epoch)
+      : m5Candles.length > 0
+      ? Number(m5Candles[m5Candles.length - 1].epoch)
+      : Math.floor(Date.now() / 1000);
+    const { levels: srLevels15d, decisionSR } = this.findSupportResistance15d(
+      h1Candles,
+      currentPrice,
+      m5CandleHeight,
+      isBoom,
+      nowEpoch,
+    );
+
     // 7. Filtro 1: Tendencia Macro Estricta (EMA 50 + EMA 21 + Pendiente en M15)
     const m15Closes = m15Candles.map((c) => Number(c.close));
     const ema50_M15 = this.calculateEMA(m15Closes, 50);
@@ -338,6 +373,14 @@ export class CrashIaStrategyService {
     const greenOk = !lastM5Spiked && (isBoom
       ? consecutiveRedM1 >= minGreenRequired
       : consecutiveGreenM1 >= minGreenRequired);
+
+    // Detección de retroceso en curso (Crash subiendo hacia resistencia / Boom bajando hacia soporte)
+    const prevM5 = m5Candles.length >= 2 ? m5Candles[m5Candles.length - 2] : null;
+    const isInRetracement = !lastM5Spiked && (
+      isBoom
+        ? (consecutiveRedM1 >= 2 || (prevM5 ? currentPrice < Number(prevM5.open) : false))
+        : (consecutiveGreenM1 >= 2 || (prevM5 ? currentPrice > Number(prevM5.open) : false))
+    );
 
     // 10. Filtro 4: Vela Amiga H1
     const { velaAmigaOk, velaAmigaMsg } = this.checkVelaAmigaH1(h1Candles, isBoom);
@@ -583,6 +626,9 @@ export class CrashIaStrategyService {
       chartCandles,
       timeframeSeconds,
       gaps,
+      isInRetracement,
+      decisionSR,
+      srLevels15d,
       retestZone: {
         isInRetest: retestInfo.isInRetest,
         isReadyForEntry: retestInfo.isReadyForEntry,
@@ -618,69 +664,87 @@ export class CrashIaStrategyService {
     for (const ev of all) {
       const isBoom = ev.marketType === 'BOOM';
       const ob = ev.activeOrderBlock;
-      if (!ob || (ob.status !== 'FRESCO' && ob.status !== 'EN_ZONA')) continue;
+      const sr = ev.decisionSR || null;
 
-      // 1. REGLA USUARIO: No entrar en zonas retail antes de tiempo ("esperar a que el mercado saque a todos").
-      // El precio debe estar DENTRO del OB y en la mitad profunda de descuento/cazada (mid50 o superior en Crash, mid50 o inferior en Boom)
-      if (!ob.inZone) continue;
-      const inDeepDiscount = isBoom ? ev.currentPrice <= ob.mid50 : ev.currentPrice >= ob.mid50;
-      if (!inDeepDiscount) continue;
-
-      // 2. Velas de enfriamiento M1 (mínimo 3 velas para dar tiempo a la cazada y retroceso)
+      // 1. Velas de enfriamiento M1 (mínimo 3 velas para dar tiempo a la cazada y retroceso)
       const coolingOk = isBoom
         ? ev.filters.consecutiveRedM1 >= 3
         : ev.filters.consecutiveGreenM1 >= 3;
       if (!coolingOk) continue;
 
-      // 3. REGLA USUARIO: "tratar de coger una tendencia" (Tendencia M15 estricta, no operar contra-tendencia)
-      if (!ev.filters.trendOk) continue;
-
-      // 4. RSI institucional saludable (sin extremos contra-tendencia)
+      // 2. RSI institucional saludable (sin extremos contra-tendencia)
       const rsi = ev.filters.rsi_M5;
       const rsiOk = isBoom
         ? (rsi >= 28 && rsi <= 65)
         : (rsi >= 35 && rsi <= 72);
       if (!rsiOk) continue;
 
-      // 5. Vela Amiga H1 a favor
+      // 3. Vela Amiga H1 a favor
       if (!ev.filters.velaAmigaOk) continue;
 
-      // 6. Viabilidad M5 confirmada (rechazo o desaceleración en zona institucional)
-      if (!ev.m5Viability?.isViable) continue;
+      // ── Ruta A: Order Block fresco/en zona + Barrido de Liquidez (requiere tendencia M15)
+      const obReady = Boolean(ob && (ob.status === 'FRESCO' || ob.status === 'EN_ZONA') && ob.inZone);
+      const inDeepDiscount = ob ? (isBoom ? ev.currentPrice <= ob.mid50 : ev.currentPrice >= ob.mid50) : false;
+      const sweep = obReady && inDeepDiscount && ev.filters.trendOk && ev.m5Viability?.isViable
+        ? this.detectLiquiditySweep(ev.chartCandles, ob!, isBoom)
+        : null;
 
-      // 6.1 CAZADA DE LIQUIDEZ CONFIRMADA (evitar la entrada "obvia" del primer toque al OB).
-      // Exige que una vela M5 reciente haya perforado el extremo del OB (sacando los SL retail)
-      // y que la última vela cerrada haya vuelto a cerrar dentro del OB (rechazo).
-      const sweep = this.detectLiquiditySweep(ev.chartCandles, ob, isBoom);
-      if (!sweep) continue;
+      // ── Ruta B: Retroceso hacia Soporte/Resistencia de hasta 15 días atrás
+      const srRejection = sr && ev.isInRetracement && sr.inZone
+        ? this.detectSrRejection(ev.chartCandles, sr, isBoom)
+        : null;
+      const srReady = Boolean(
+        ev.isInRetracement &&
+        sr &&
+        sr.inZone &&
+        (ev.m5Viability?.isViable || srRejection !== null),
+      );
 
-      // 7. Cálculo riguroso de Score Institucional Sniper (máx 100)
+      if (!sweep && !srReady) continue;
+
+      const decisionSource: SpikeRadarEntry['decisionSource'] =
+        sweep && srReady ? 'CONFLUENCIA_OB_SR15D'
+        : sweep ? 'OB_SWEEP'
+        : 'SR_15D_RETRACEMENT';
+
+      // 4. Cálculo riguroso de Score Institucional Sniper (máx 100)
       let score = 50;
       if (ev.filters.trendOk) score += 15;
       if (ev.filters.velaAmigaOk) score += 10;
-      if (inDeepDiscount) score += 10;
-      if (ev.m5Viability?.isViable) score += 5;
+      if (inDeepDiscount || (sr && sr.inZone)) score += 10;
+      if (sr && sr.inZone && sr.touches >= 2) score += 5;
+      if (ev.m5Viability?.isViable || srRejection !== null) score += 5;
       if (ev.vCandidate) score += 5;
       if (isBoom && rsi >= 35 && rsi <= 55) score += 5;
       if (!isBoom && rsi >= 45 && rsi <= 65) score += 5;
+      if (decisionSource === 'CONFLUENCIA_OB_SR15D') score += 5;
 
-      // 8. FILTRO ULTRA-SNIPER ESTRICTO: Solo emitir señales de alta convicción (score >= 80)
-      // "menos señales y tratar de coger una tendencia"
+      // 5. FILTRO ULTRA-SNIPER ESTRICTO: Solo emitir señales de alta convicción (score >= 80)
       if (score < 80) continue;
 
-      // Entrada al precio real (tras el rechazo) y SL justo detrás de la mecha de la cazada:
-      // SL estructural más ajustado que el anterior (OB + 0.4 velas), alineado con el riesgo en USD.
       const entryPrice = ev.currentPrice;
       const slBuffer = ev.m5CandleHeight * 0.25;
+      const anchorSlExtreme = sweep
+        ? sweep.sweepPrice
+        : srRejection !== null
+        ? srRejection
+        : isBoom
+        ? sr!.zoneLow
+        : sr!.zoneHigh;
+
       const stopLossPrice = isBoom
-        ? Math.min(sweep.sweepPrice - slBuffer, ev.currentPrice - slBuffer)
-        : Math.max(sweep.sweepPrice + slBuffer, ev.currentPrice + slBuffer);
+        ? Math.min(anchorSlExtreme - slBuffer, ev.currentPrice - slBuffer)
+        : Math.max(anchorSlExtreme + slBuffer, ev.currentPrice + slBuffer);
 
       const actualRisk = Math.max(Math.abs(entryPrice - stopLossPrice), ev.m5CandleHeight * 0.5);
       const takeProfitPrice = isBoom
         ? Number((entryPrice + 3.0 * actualRisk).toFixed(2))
         : Number((entryPrice - 3.0 * actualRisk).toFixed(2));
       const riskReward = 3.0;
+
+      const viabilityMsg = decisionSource === 'SR_15D_RETRACEMENT' && sr
+        ? `Retroceso en ${isBoom ? 'Soporte' : 'Resistencia'} 15D @ ${sr.price} (${sr.touches} toques, hace ${sr.daysAgo}d)`
+        : ev.m5Viability.reason;
 
       radar.push({
         symbol:         ev.symbol,
@@ -694,21 +758,58 @@ export class CrashIaStrategyService {
         riskReward,
         h1LinePrice:    ev.h1LinePrice,
         vLinePrice:     ev.vLinePrice,
-        obStatus:       ob.status,
-        obMid50:        ob.mid50,
-        obDistToPrice:  parseFloat(ob.distToPrice.toFixed(3)),
+        obStatus:       ob ? ob.status : 'EN_ZONA',
+        obMid50:        ob ? ob.mid50 : (sr ? sr.price : ev.entryLevel50),
+        obDistToPrice:  ob ? parseFloat(ob.distToPrice.toFixed(3)) : (sr ? sr.distToPrice : 0),
         rsi_M5:         parseFloat(rsi.toFixed(1)),
         trendM15:       ev.filters.trendM15,
-        m5ViabilityReason: ev.m5Viability.reason,
+        m5ViabilityReason: viabilityMsg,
         velaAmigaMsg:   ev.filters.velaAmigaMsg,
         score:          Math.min(100, score),
         canSell:        !isBoom,
         canBuy:         isBoom,
-        sweepPrice:     parseFloat(sweep.sweepPrice.toFixed(3)),
+        sweepPrice:     sweep ? parseFloat(sweep.sweepPrice.toFixed(3)) : undefined,
+        decisionSource,
+        isInRetracement: ev.isInRetracement,
+        decisionSR:     sr,
       });
     }
 
     return radar.sort((a, b) => b.score - a.score);
+  }
+
+  /**
+   * Detecta rechazo o desaceleración en M5 al tocar la zona de Soporte/Resistencia de 15 días.
+   * Retorna el extremo de la mecha de rechazo o null si aún no hay reacción.
+   */
+  private detectSrRejection(
+    candles: { open: number; high: number; low: number; close: number }[],
+    sr: SupportResistance15dLevel,
+    isBoom: boolean,
+    lookback = 4,
+  ): number | null {
+    if (!candles || candles.length < 3) return null;
+    const closed = candles.slice(0, -1);
+    const lastClosed = closed[closed.length - 1];
+    const window = closed.slice(-lookback);
+
+    if (!isBoom) {
+      const touched = window.filter((c) => c.high >= sr.zoneLow);
+      if (!touched.length) return null;
+      const extreme = Math.max(...touched.map((c) => c.high));
+      const upperWick = lastClosed.high - Math.max(lastClosed.open, lastClosed.close);
+      const body = Math.abs(lastClosed.close - lastClosed.open);
+      const rejected = lastClosed.close <= sr.zoneHigh && (lastClosed.close <= lastClosed.open || upperWick > body * 0.6);
+      return rejected ? extreme : null;
+    }
+
+    const touched = window.filter((c) => c.low <= sr.zoneHigh);
+    if (!touched.length) return null;
+    const extreme = Math.min(...touched.map((c) => c.low));
+    const lowerWick = Math.min(lastClosed.open, lastClosed.close) - lastClosed.low;
+    const body = Math.abs(lastClosed.close - lastClosed.open);
+    const rejected = lastClosed.close >= sr.zoneLow && (lastClosed.close >= lastClosed.open || lowerWick > body * 0.6);
+    return rejected ? extreme : null;
   }
 
   /**
@@ -1861,6 +1962,140 @@ export class CrashIaStrategyService {
     }
 
     return bestLevel;
+  }
+
+  /**
+   * Identifica soportes y resistencias relevantes en H1 hasta 15 días atrás.
+   * Agrupa fractales de 5 velas en zonas, cuenta toques reales y selecciona el nivel
+   * de Soporte (Boom / Compra) o Resistencia (Crash / Venta) considerado para la decisión.
+   */
+  private findSupportResistance15d(
+    h1Candles: any[],
+    currentPrice: number,
+    m5CandleHeight: number,
+    isBoom: boolean,
+    nowEpoch: number,
+  ): { levels: SupportResistance15dLevel[]; decisionSR: SupportResistance15dLevel | null } {
+    if (!h1Candles || h1Candles.length < 7 || currentPrice <= 0) {
+      return { levels: [], decisionSR: null };
+    }
+
+    const fifteenDaysAgo = nowEpoch - 15 * 86400;
+    const recentH1 = h1Candles.filter((c) => Number(c.epoch) >= fifteenDaysAgo);
+    const candles = recentH1.length >= 7 ? recentH1 : h1Candles;
+
+    const zoneTolerance = Math.max(m5CandleHeight * 1.6, currentPrice * 0.0008);
+    const zoneHalf = zoneTolerance * 0.6;
+
+    interface RawCluster {
+      type: 'SUPPORT' | 'RESISTANCE';
+      prices: number[];
+      epochs: number[];
+    }
+    const clusters: RawCluster[] = [];
+
+    const addSwing = (type: 'SUPPORT' | 'RESISTANCE', price: number, epoch: number) => {
+      for (const cl of clusters) {
+        if (cl.type !== type) continue;
+        const avg = cl.prices.reduce((s, p) => s + p, 0) / cl.prices.length;
+        if (Math.abs(price - avg) <= zoneTolerance) {
+          cl.prices.push(price);
+          cl.epochs.push(epoch);
+          return;
+        }
+      }
+      clusters.push({ type, prices: [price], epochs: [epoch] });
+    };
+
+    for (let i = 2; i < candles.length - 2; i++) {
+      const h = Number(candles[i].high);
+      const l = Number(candles[i].low);
+      const ep = Number(candles[i].epoch);
+
+      const isSwingHigh =
+        h > Number(candles[i - 1].high) &&
+        h >= Number(candles[i - 2].high) &&
+        h > Number(candles[i + 1].high) &&
+        h >= Number(candles[i + 2].high);
+      if (isSwingHigh) addSwing('RESISTANCE', h, ep);
+
+      const isSwingLow =
+        l < Number(candles[i - 1].low) &&
+        l <= Number(candles[i - 2].low) &&
+        l < Number(candles[i + 1].low) &&
+        l <= Number(candles[i + 2].low);
+      if (isSwingLow) addSwing('SUPPORT', l, ep);
+    }
+
+    const levels: SupportResistance15dLevel[] = clusters.map((cl) => {
+      const avgPrice = cl.prices.reduce((s, p) => s + p, 0) / cl.prices.length;
+      const zoneLow = avgPrice - zoneHalf;
+      const zoneHigh = avgPrice + zoneHalf;
+
+      // Contar toques adicionales de mechas H1 que respetaron la zona (separados al menos 2 velas)
+      let extraTouches = 0;
+      let lastIdx = -10;
+      for (let i = 0; i < candles.length; i++) {
+        if (i - lastIdx < 3) continue;
+        const ep = Number(candles[i].epoch);
+        if (cl.epochs.includes(ep)) {
+          lastIdx = i;
+          continue;
+        }
+        const hit = cl.type === 'RESISTANCE'
+          ? Number(candles[i].high) >= zoneLow && Number(candles[i].close) <= zoneHigh
+          : Number(candles[i].low) <= zoneHigh && Number(candles[i].close) >= zoneLow;
+        if (hit) {
+          extraTouches += 1;
+          cl.epochs.push(ep);
+          lastIdx = i;
+        }
+      }
+
+      const touches = cl.prices.length + extraTouches;
+      const firstTouchEpoch = Math.min(...cl.epochs);
+      const lastTouchEpoch = Math.max(...cl.epochs);
+      const daysAgo = Number(Math.max(0, (nowEpoch - lastTouchEpoch) / 86400).toFixed(1));
+      const distToPrice = Math.abs(avgPrice - currentPrice);
+      const inZone = currentPrice >= zoneLow && currentPrice <= zoneHigh;
+
+      return {
+        price: parseFloat(avgPrice.toFixed(3)),
+        type: cl.type,
+        touches,
+        strength: touches >= 2 ? 'FUERTE' : 'MODERADO',
+        firstTouchEpoch,
+        lastTouchEpoch,
+        daysAgo,
+        timeStr: new Date(lastTouchEpoch * 1000).toLocaleString(),
+        distToPrice: parseFloat(distToPrice.toFixed(3)),
+        zoneLow: parseFloat(zoneLow.toFixed(3)),
+        zoneHigh: parseFloat(zoneHigh.toFixed(3)),
+        inZone,
+      };
+    });
+
+    const targetType: 'SUPPORT' | 'RESISTANCE' = isBoom ? 'SUPPORT' : 'RESISTANCE';
+    const directional = levels.filter((lvl) => lvl.type === targetType);
+
+    // Priorizar nivel en zona; si no hay en zona, el soporte debajo (Boom) o resistencia arriba (Crash) más cercano
+    const inZoneMatches = directional
+      .filter((lvl) => lvl.inZone)
+      .sort((a, b) => b.touches - a.touches || a.distToPrice - b.distToPrice);
+
+    let decisionSR: SupportResistance15dLevel | null = inZoneMatches[0] || null;
+    if (!decisionSR && directional.length > 0) {
+      const ahead = directional
+        .filter((lvl) => (isBoom ? lvl.price <= currentPrice + zoneHalf : lvl.price >= currentPrice - zoneHalf))
+        .sort((a, b) => a.distToPrice - b.distToPrice || b.touches - a.touches);
+      decisionSR = ahead[0] || [...directional].sort((a, b) => a.distToPrice - b.distToPrice)[0];
+    }
+
+    const sortedLevels = levels
+      .sort((a, b) => a.distToPrice - b.distToPrice)
+      .slice(0, 12);
+
+    return { levels: sortedLevels, decisionSR };
   }
 
   /**

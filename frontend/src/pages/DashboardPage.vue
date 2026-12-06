@@ -156,9 +156,27 @@
                 <q-badge outline color="teal-7" label="✓ Enfriamiento" />
                 <q-badge outline color="teal-7" label="✓ Tendencia M15" />
                 <q-badge
+                  v-if="entry.decisionSR"
+                  outline
+                  :color="entry.decisionSR.type === 'SUPPORT' ? 'teal-9' : 'pink-8'"
+                  :label="entry.decisionSource === 'CONFLUENCIA_OB_SR15D' ? '✓ Confluencia OB + S/R 15D' : '✓ S/R 15D'"
+                />
+                <q-badge
                   :color="entry.obStatus === 'FRESCO' ? 'green-8' : 'amber-8'"
                   :label="entry.obStatus"
                 />
+              </div>
+
+              <div
+                v-if="entry.decisionSR"
+                class="q-px-sm q-py-xs rounded-borders q-mb-sm text-caption row items-center justify-between"
+                :class="entry.decisionSR.type === 'SUPPORT' ? 'bg-teal-1 text-teal-10' : 'bg-pink-1 text-pink-10'"
+              >
+                <span class="text-weight-bold">
+                  {{ entry.decisionSR.type === 'SUPPORT' ? '🛡️ Soporte 15D:' : '🧱 Resistencia 15D:' }}
+                  <span class="font-mono">{{ entry.decisionSR.price }}</span>
+                </span>
+                <span>{{ entry.decisionSR.touches }} toques · hace {{ entry.decisionSR.daysAgo }}d</span>
               </div>
 
               <div class="row items-center justify-between">
@@ -262,9 +280,27 @@
                   <q-badge outline color="teal-7" label="✓ Vela Amiga" />
                   <q-badge outline color="teal-7" label="✓ Tendencia" />
                   <q-badge
+                    v-if="entry.decisionSR"
+                    outline
+                    :color="entry.decisionSR.type === 'SUPPORT' ? 'teal-9' : 'pink-8'"
+                    label="✓ S/R 15D"
+                  />
+                  <q-badge
                     :color="entry.obStatus === 'FRESCO' ? 'green-8' : 'amber-8'"
                     :label="entry.obStatus || 'CONFIRMADO'"
                   />
+                </div>
+
+                <div
+                  v-if="entry.decisionSR"
+                  class="q-px-sm q-py-xs rounded-borders q-mb-sm text-caption row items-center justify-between"
+                  :class="entry.decisionSR.type === 'SUPPORT' ? 'bg-teal-1 text-teal-10' : 'bg-pink-1 text-pink-10'"
+                >
+                  <span class="text-weight-bold">
+                    {{ entry.decisionSR.type === 'SUPPORT' ? '🛡️ Soporte 15D:' : '🧱 Resistencia 15D:' }}
+                    <span class="font-mono">{{ entry.decisionSR.price }}</span>
+                  </span>
+                  <span>{{ entry.decisionSR.touches }} toques · hace {{ entry.decisionSR.daysAgo }}d</span>
                 </div>
 
                 <div class="row items-center justify-between">

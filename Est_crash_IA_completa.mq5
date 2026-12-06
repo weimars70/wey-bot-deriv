@@ -9,7 +9,7 @@
 //|   e incluye botones de navegacion para llegar facil en el grafico |
 //+------------------------------------------------------------------+
 #property copyright "Estrategia por partes"
-#property version   "1.50"
+#property version   "1.70"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -71,18 +71,20 @@ input bool            OnlyUpperHalfOfZone    = true;              // Entrar solo
 input double          ZoneEntryRatio         = 0.50;              // Porcentaje de la zona para entrar (0.50 = de la mitad hacia arriba)
 
 input group "=== Gestion de Salidas (USD, Spikes y Tiempo) ==="
-input double          MaxLossUSD             = 3.0;               // Stop Loss en USD: cerrar inmediatamente si llega a -3 USD
+input double          MaxLossUSD             = 6.0;               // Stop Loss en USD: cerrar si llega a -6 USD (espacio para oscilacion previa al spike)
 input bool            NoSlInZone             = true;              // No cerrar el trade mientras el precio este dentro de la zona demarcada
 input bool            CloseOnZoneExit        = true;              // Cerrar operacion al alcanzar el SL por encima de la zona
 input double          ZoneSlCandlesM5        = 1.0;               // Margen de Stop Loss tras terminar la zona (en velas M5, 1.0 = 1 vela M5)
-input bool            CloseAfterM5TimeOutside= true;              // Cerrar si pasan 5 minutos (1 vela M5) fuera de la zona sin spike
+input bool            CloseAfterM5TimeOutside= true;              // Cerrar si pasa el tiempo configurado fuera de la zona sin spike
+input int             MinutesOutsideZone     = 10;                // Minutos fuera de zona antes de cerrar (10 = 10 velas M1 = 10 min)
 input double          ZoneExitBufferPts      = 0.0;               // Margen extra de puntos por encima de la zona (opcional)
-input double          MinProfitUSD           = 3.0;               // Ganancia minima en USD para cerrar tras spike (menos de 3 USD deja correr)
+input double          MinProfitUSD           = 5.0;               // Ganancia minima en USD para cerrar tras spike
 input int             MaxMinutesWithoutSpike = 15;                // Minutos maximos sin spike para evaluar salida
 input bool            ManageSpikeExit        = true;              // Cerrar operacion tras spike si profit >= 3 USD
-input int             WaitSecondsAfterSpike  = 300;               // Tiempo de espera tras spike (300 seg = 1 vela M5)
+input int             WaitSecondsAfterSpike  = 300;               // Tiempo de espera tras spike (300 seg = 5 min)
 input double          CustomSpikeDrop        = 0.0;               // Caida minima para considerar spike (0 = auto segun Crash)
-input int             CooldownAfterClose     = 15;                // Segundos de pausa tras cerrar antes de buscar otra oportunidad
+input int             CooldownAfterClose     = 60;                // Segundos de pausa tras cerrar antes de buscar otra oportunidad (60 = 1 min)
+input int             CooldownAfterLoss      = 300;               // Segundos de pausa extra tras un SL antes de buscar entrada (300 = 5 min)
 
 input group "=== Proteccion Universal de Entrada contra Spikes ==="
 input bool            NeverEnterAfterSpike           = true;   // Nunca entrar al final de un spike (aplica a TODOS los modos y zonas)
@@ -147,6 +149,23 @@ input int             TrendContinuationGreenBars = 4;                 // Velas v
 input bool            RequireBelowH1Line         = true;              // Exigir que el precio este por debajo del cierre H1 anterior
 input int             MaxTradesPerH1Trend        = 3;                 // Maximo de operaciones por continuacion por hora H1
 
+input group "=== S/R Retroceso: Soporte y Resistencia en Retroceso ==="
+input bool            UseSRRetroceso         = true;
+input int             SR_DaysLookback        = 15;
+input ENUM_TIMEFRAMES SR_Timeframe           = PERIOD_H1;
+input int             SR_MinTouches          = 3;                 // Minimo 3 toques para nivel valido (antes era 2)
+input double          SR_TouchTolerancePts   = 10.0;              // Tolerancia estricta para contar toque (antes 15)
+input double          SR_MinReactionPts      = 60.0;              // Reaccion minima 60 pts = movimiento real (antes 30)
+input int             SR_RetrocesoGreenBars  = 5;                 // 5 velas M1 de acumulacion minimas (antes 3)
+input double          SR_EntryTolerancePts   = 10.0;              // Zona de entrada estrecha 10 pts (antes 20)
+input color           SR_ResistanceColor     = clrOrangeRed;
+input color           SR_SupportColor        = clrLimeGreen;
+input int             SR_LineWidth           = 2;
+input bool            SR_ShowLabel           = true;
+input bool            SR_EnableTradeOnSR     = true;
+input bool            SR_BlockOtherEntries   = true;
+input double          SR_AnticipationPts     = 15.0;              // Anticipacion: entrar cuando el precio esta a N pts del nivel (15 = entra 15 pts antes)
+
 input group "=== Configuracion Patron V ==="
 input ENUM_TIMEFRAMES V_Timeframe        = PERIOD_M5;      // Timeframe para buscar la V (por defecto M5)
 input int             SearchDays         = 30;             // Dias hacia atras para escanear (30 dias)
@@ -190,6 +209,7 @@ datetime g_lastSpikeTime        = 0;
 bool     g_spikeDetected        = false;
 ulong    g_activeTicket         = 0;
 datetime g_lastCloseTime        = 0;
+datetime g_lastLossTime         = 0;      // Momento del ultimo cierre por SL
 datetime g_positionOpenTime     = 0;
 datetime g_lossHour             = 0;
 string   g_activeTradeType      = "";
@@ -235,6 +255,28 @@ datetime g_candleProgFailedTime     = 0;
 datetime lastH1BarTime          = 0;
 datetime g_realtimeBoxStartTime = 0;
 
+// --- Variables modulo S/R Retroceso ---
+string SR_ActiveLineName  = "SR_Active_Line";
+string SR_ActiveLabelName = "SR_Active_Label";
+string SR_AllLinesPrefix  = "SR_Level_";
+
+struct SRLevel { double price; int touches; bool isResistance; datetime firstTime; datetime lastTime; };
+SRLevel  g_srLevels[];
+int      g_srTotal        = 0;
+bool     g_srSignalActive = false;
+double   g_srSignalPrice  = 0.0;
+bool     g_srSignalIsSell = false;
+string   g_srSignalReason = "";
+bool     g_srRetrocesoActive = false;
+double   g_srFixedPrice   = 0.0;
+bool     g_srFixedIsSell  = false;
+bool     g_srLevelFixed   = false;
+int      g_srFixedTouches = 0;
+bool     g_srPriceReached = false;
+datetime g_srReachedTime  = 0;
+double   g_srReachedBid   = 0.0;
+datetime g_srSignalTime   = 0;
+
 // Estructura para almacenar las posiciones de las V encontradas
 struct VPatternInfo
 {
@@ -273,6 +315,13 @@ bool EvaluateH1MirrorCandles(double refPrice, VCandidate &outCandidate);
 void UpdateH1StructuralLevel();
 bool IsRecentSpikeActive(double currentBid);
 #define IsRecentSpikeOutsideZone IsRecentSpikeActive
+
+bool IsSymbolBoom();
+void ScanSRLevels();
+bool DetectRetroceso();
+void UpdateSRModule();
+void DrawSRLevels();
+void ClearSRObjects();
 
 //+------------------------------------------------------------------+
 //| Borra todos los recuadros, flechas y lineas moradas de las V     |
@@ -313,6 +362,7 @@ void ClearObjects()
    g_h1StructuralActive   = false;
    ClearVBoxes();
    ClearNavButtons();
+   ClearSRObjects();
 }
 
 //+------------------------------------------------------------------+
@@ -669,6 +719,7 @@ void OnTick()
    UpdateRealtimeBox();
    UpdateH1StructuralLevel();
    ManageOpenPositionAndSpikes();
+   UpdateSRModule();
    CheckTradeEntry();
    CheckDoubleWickPatternOnChart();
    UpdateChartComment();
@@ -683,6 +734,7 @@ void OnTimer()
    UpdateRealtimeBox();
    UpdateH1StructuralLevel();
    ManageOpenPositionAndSpikes();
+   UpdateSRModule();
    CheckTradeEntry();
    CheckDoubleWickPatternOnChart();
    UpdateNavButtonsText();
@@ -725,6 +777,15 @@ void RecalculateHourly()
    UpdateH1StructuralLevel();
    UpdateVPatterns();
    UpdateRealtimeBox();
+   g_srLevelFixed   = false;
+   g_srFixedPrice   = 0.0;
+   g_srPriceReached = false;
+   g_srReachedTime  = 0;
+   g_srSignalTime   = 0;
+   g_srSignalActive = false;
+   ScanSRLevels();
+   DrawSRLevels();
+   UpdateSRModule();
    CreateNavButtons();
    ChartRedraw(0);
 }
@@ -2397,12 +2458,10 @@ void ManageOpenPositionAndSpikes()
       inZone = (currentBid >= zoneFloor && currentBid <= slPrice);
 
    // ====================================================================
-   // REGLA CRITICA: STOP LOSS A 1 VELA DE 5 MINUTOS TRAS TERMINAR LA ZONA
-   // ====================================================================
-   // En operaciones SELL de Crash por zona (Caja o Estructural), el SL se ubica
-   // exactamente a 1 vela M5 (ZoneSlCandlesM5) despues de terminar la zona.
-   // Si el precio supera ese nivel, o permanece 5 min (1 vela M5) fuera de la
-   // zona sin spike, se ejecuta el cierre inmediato por invalidacion.
+   // REGLA CRITICA: STOP LOSS CONFIGURABLE TRAS TERMINAR LA ZONA
+   // El SL se ubica a ZoneSlCandlesM5 velas M5 despues del techo de la zona.
+   // Si el precio supera ese nivel, o permanece MinutesOutsideZone minutos
+   // fuera de la zona sin spike, se ejecuta el cierre por invalidacion.
    if(CloseOnZoneExit && (g_activeTradeType == "Caja" || g_activeTradeType == "Estructural") && zoneCeiling > 0)
    {
       // Monitoreo de tiempo transcurrido fuera del techo de la zona
@@ -2426,12 +2485,12 @@ void ManageOpenPositionAndSpikes()
          slReason = StringFormat("Precio %.*f supero techo %.*f + 1 vela M5 (%.*f pts, SL en %.*f)",
                                  _Digits, currentBid, _Digits, zoneCeiling, _Digits, slMargin, _Digits, slPrice);
       }
-      // Condicion 2: El precio lleva 5 minutos (1 vela M5 = 300 seg) fuera de la zona sin reaccion de spike
-      else if(CloseAfterM5TimeOutside && g_zoneExitTime > 0 && (TimeCurrent() - g_zoneExitTime) >= 300)
+      // Condicion 2: El precio lleva el tiempo configurado fuera de la zona sin reaccion de spike
+      else if(CloseAfterM5TimeOutside && g_zoneExitTime > 0 && (TimeCurrent() - g_zoneExitTime) >= (MinutesOutsideZone * 60))
       {
          slTriggered = true;
-         slReason = StringFormat("1 vela M5 (5 min) transcurridos fuera de la zona (techo %.*f) sin spike",
-                                 _Digits, zoneCeiling);
+         slReason = StringFormat("%d minutos transcurridos fuera de la zona (techo %.*f) sin spike",
+                                 MinutesOutsideZone, _Digits, zoneCeiling);
       }
 
       if(slTriggered)
@@ -2443,6 +2502,7 @@ void ManageOpenPositionAndSpikes()
          {
             g_lossHour            = iTime(_Symbol, PERIOD_H1, 0); // Bloquear reentradas en esta hora
             g_lastCloseTime       = TimeCurrent();
+            g_lastLossTime        = TimeCurrent();
             g_activeTicket        = 0;
             g_spikeDetected       = false;
             g_lastSpikeTime       = 0;
@@ -2451,6 +2511,12 @@ void ManageOpenPositionAndSpikes()
             g_activeTradeType     = "";
             g_activeTradeZoneLow  = 0.0;
             g_activeTradeZoneHigh = 0.0;
+            // Resetear nivel S/R para no reentrar en el mismo nivel tras SL
+            g_srSignalActive  = false;
+            g_srPriceReached  = false;
+            g_srLevelFixed    = false;
+            g_srFixedPrice    = 0.0;
+            g_srSignalTime    = 0;
 
             if(EnableTradeAlerts)
             {
@@ -2479,6 +2545,7 @@ void ManageOpenPositionAndSpikes()
          {
             g_lossHour            = iTime(_Symbol, PERIOD_H1, 0); // Bloquear reentradas en esta hora
             g_lastCloseTime       = TimeCurrent();
+            g_lastLossTime        = TimeCurrent();
             g_activeTicket        = 0;
             g_spikeDetected       = false;
             g_lastSpikeTime       = 0;
@@ -2486,6 +2553,12 @@ void ManageOpenPositionAndSpikes()
             g_activeTradeType     = "";
             g_activeTradeZoneLow  = 0.0;
             g_activeTradeZoneHigh = 0.0;
+            // Resetear nivel S/R para no reentrar en el mismo nivel tras SL
+            g_srSignalActive  = false;
+            g_srPriceReached  = false;
+            g_srLevelFixed    = false;
+            g_srFixedPrice    = 0.0;
+            g_srSignalTime    = 0;
 
             if(EnableTradeAlerts)
             {
@@ -2541,7 +2614,7 @@ void ManageOpenPositionAndSpikes()
       }
    }
 
-   // 2. Si ya hubo spike, esperar 1 vela de 5 minutos (300 seg) por si hay nuevo spike
+   // 2. Si ya hubo spike, esperar WaitSecondsAfterSpike seg por si hay nuevo spike
    if(ManageSpikeExit && g_spikeDetected && g_lastSpikeTime > 0)
    {
       int elapsed = (int)(TimeCurrent() - g_lastSpikeTime);
@@ -2605,6 +2678,10 @@ void CheckTradeEntry()
    if(g_lastCloseTime > 0 && (TimeCurrent() - g_lastCloseTime) < CooldownAfterClose)
       return;
 
+   // Pausa extendida tras un SL — esperar CooldownAfterLoss segundos
+   if(g_lastLossTime > 0 && (TimeCurrent() - g_lastLossTime) < CooldownAfterLoss)
+      return;
+
    datetime currentH1 = iTime(_Symbol, PERIOD_H1, 0);
 
    // Opcional: solo si se desea limitar a 1 por hora
@@ -2633,6 +2710,42 @@ void CheckTradeEntry()
    if(bid <= 0)
       return;
 
+   // RUTA DIRECTA S/R — ejecuta sin pasar por filtros de Crash
+   if(UseSRRetroceso && SR_EnableTradeOnSR && g_srSignalActive)
+   {
+      double freshBid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      if(freshBid <= 0) return;
+      double lot = GetLotSizeForSymbol();
+      trade.SetDeviationInPoints(SlippagePoints);
+      trade.SetTypeFillingBySymbol(_Symbol);
+      double tpPrice = 0.0;
+      string comment = StringFormat("Crash-V [S/R-%s]", g_srSignalIsSell ? "SELL" : "BUY");
+      bool orderOk = g_srSignalIsSell
+                     ? trade.Sell(lot, _Symbol, freshBid, 0.0, tpPrice, comment)
+                     : trade.Buy(lot,  _Symbol, freshBid, 0.0, tpPrice, comment);
+      if(orderOk)
+      {
+         double srTol = SR_EntryTolerancePts;
+         g_activeTradeType     = "S/R-Retroceso";
+         g_activeTradeZoneLow  = g_srSignalPrice - srTol;
+         g_activeTradeZoneHigh = g_srSignalPrice + srTol;
+         g_lastTradeHour       = currentH1;
+         g_lastTrackedBid      = freshBid;
+         g_spikeDetected       = false;
+         g_lastSpikeTime       = 0;
+         g_positionOpenTime    = TimeCurrent();
+         g_activeTicket        = trade.ResultOrder();
+         g_srPriceReached      = false;
+         g_srSignalActive      = false;
+         if(EnableTradeAlerts)
+            Alert(StringFormat("Entrada %s S/R en %s | %s", g_srSignalIsSell?"SELL":"BUY", _Symbol, DoubleToString(freshBid,_Digits)));
+         Print(StringFormat("Orden %s S/R. Ticket:%d Precio:%s", g_srSignalIsSell?"SELL":"BUY", trade.ResultOrder(), DoubleToString(freshBid,_Digits)));
+      }
+      else
+         Print("Error S/R: ", trade.ResultRetcode(), " - ", trade.ResultRetcodeDescription());
+      return;
+   }
+
    // REGLA CRITICA 1: NUNCA entrar al final de un spike en NINGUN modo
    if(IsRecentSpikeActive(bid))
       return;
@@ -2648,13 +2761,19 @@ void CheckTradeEntry()
    bool isStructuralEntry = false;
    string entryType       = "";
 
+   // Bloqueo de Vela Amiga y Progresion para entradas estandar de Caja y Tendencia
+   bool standardBlocked  = (UseVelaAmigaFilter && g_velaAmigaBlocked);
+   // En retesteo activo hacia S/R, el filtro de progresion no aplica
+   bool srRetesteoActive = (UseSRRetroceso && g_srLevelFixed && g_srRetrocesoActive);
+   bool boxProgBlocked   = (ApplyProgressionToBox && progBlocked && !srRetesteoActive);
+
    // ==============================================================
    // MODO ESTRUCTURAL H1: ENTRADA POR LLEGADA AL NIVEL HORIZONTAL
    // ==============================================================
    if(UseH1StructuralLevel && g_h1StructuralActive && g_h1StructuralPrice > 0)
    {
       bool structuralBlocked = (ApplyVelaAmigaToStructural && UseVelaAmigaFilter && g_velaAmigaBlocked);
-      if(ApplyProgressionToStructural && progBlocked)
+      if(ApplyProgressionToStructural && progBlocked && !srRetesteoActive)
          structuralBlocked = true;
 
       if(!structuralBlocked)
@@ -2677,17 +2796,7 @@ void CheckTradeEntry()
       }
    }
 
-   // Bloqueo de Vela Amiga y Progresion para entradas estandar de Caja y Tendencia
-   bool standardBlocked = (UseVelaAmigaFilter && g_velaAmigaBlocked);
-   bool boxProgBlocked  = (ApplyProgressionToBox && progBlocked);
-
-   // ==============================================================
-   // CASO A: SWITCH "SOLO ESTRATEGIA" ACTIVADO (g_onlyStrategy == true)
-   // ==============================================================
-   // Solo entra cuando el precio toca el rectangulo morado del patron V.
-   // NO evalua EMA, NO evalua RSI, pero SI EXIGE acumulacion verde sin spikes
-   if(g_onlyStrategy && !standardBlocked && !boxProgBlocked)
-   {
+   if(g_onlyStrategy && !standardBlocked && !boxProgBlocked)   {
       if(g_rectActive && g_rectPriceLow > 0 && g_rectPriceHigh > g_rectPriceLow)
       {
          double entryFloor = g_rectPriceLow;
@@ -2835,6 +2944,286 @@ void CheckTradeEntry()
       {
          Print("Error al ejecutar Sell: ", trade.ResultRetcode(), " - ", trade.ResultRetcodeDescription());
       }
+   }
+}
+//+------------------------------------------------------------------+
+
+//+------------------------------------------------------------------+
+bool IsSymbolBoom()
+{
+   string sym = _Symbol; StringToUpper(sym);
+   return (StringFind(sym,"BOOM")>=0 || StringFind(sym,"BM")>=0);
+}
+
+void ClearSRObjects()
+{
+   ObjectDelete(0, SR_ActiveLineName);
+   ObjectDelete(0, SR_ActiveLabelName);
+   ObjectsDeleteAll(0, SR_AllLinesPrefix);
+   g_srSignalActive = false; g_srSignalPrice = 0.0;
+   g_srRetrocesoActive = false; g_srTotal = 0; ArrayResize(g_srLevels,0);
+   g_srFixedPrice=0.0; g_srLevelFixed=false; g_srPriceReached=false;
+   g_srReachedTime=0; g_srSignalTime=0; g_srReachedBid=0.0;
+}
+
+bool DetectRetroceso()
+{
+   if(!UseSRRetroceso) return false;
+   string sym=_Symbol; StringToUpper(sym);
+   bool isBoom=(StringFind(sym,"BOOM")>=0||StringFind(sym,"BM")>=0);
+   int totalM1=iBars(_Symbol,PERIOD_M1);
+   int limit=MathMin(50,totalM1-1);
+   int count=0;
+   double spikeTh=GetSpikeThreshold();
+   for(int i=1;i<=limit;i++)
+   {
+      double o=iOpen(_Symbol,PERIOD_M1,i), c=iClose(_Symbol,PERIOD_M1,i);
+      double l=iLow(_Symbol,PERIOD_M1,i),  h=iHigh(_Symbol,PERIOD_M1,i);
+      if(isBoom){ if(c<o&&(h-o)<spikeTh) count++; else break; }
+      else      { if(c>=o&&(o-l)<spikeTh) count++; else break; }
+   }
+   return (count>=SR_RetrocesoGreenBars);
+}
+
+void ScanSRLevels()
+{
+   ArrayResize(g_srLevels,0); g_srTotal=0;
+   int totalBars=iBars(_Symbol,SR_Timeframe);
+   if(totalBars<10) return;
+   datetime startLimit=TimeCurrent()-((long)SR_DaysLookback*86400);
+   int shiftLimit=iBarShift(_Symbol,SR_Timeframe,startLimit,false);
+   if(shiftLimit<=0) shiftLimit=SR_DaysLookback*24;
+   int limit=MathMin(shiftLimit,totalBars-2);
+   double tolPts=SR_TouchTolerancePts;
+   double minReact=SR_MinReactionPts;
+   double pivotPrices[]; bool pivotIsHigh[]; datetime pivotTimes[];
+   int pivotCount=0;
+   ArrayResize(pivotPrices,limit); ArrayResize(pivotIsHigh,limit); ArrayResize(pivotTimes,limit);
+   for(int k=2;k<limit-1;k++)
+   {
+      double h=iHigh(_Symbol,SR_Timeframe,k), l=iLow(_Symbol,SR_Timeframe,k);
+      double h1=iHigh(_Symbol,SR_Timeframe,k+1), h0=iHigh(_Symbol,SR_Timeframe,k-1);
+      double l1=iLow(_Symbol,SR_Timeframe,k+1),  l0=iLow(_Symbol,SR_Timeframe,k-1);
+      if(h>=h1&&h>=h0){ pivotPrices[pivotCount]=h; pivotIsHigh[pivotCount]=true;  pivotTimes[pivotCount]=iTime(_Symbol,SR_Timeframe,k); pivotCount++; }
+      if(l<=l1&&l<=l0){ pivotPrices[pivotCount]=l; pivotIsHigh[pivotCount]=false; pivotTimes[pivotCount]=iTime(_Symbol,SR_Timeframe,k); pivotCount++; }
+   }
+   bool processed[]; ArrayResize(processed,pivotCount); ArrayInitialize(processed,false);
+   for(int i=0;i<pivotCount;i++)
+   {
+      if(processed[i]) continue;
+      double clusterPrice=pivotPrices[i]; bool clusterIsHigh=pivotIsHigh[i];
+      int touches=1; datetime firstTime=pivotTimes[i], lastTime=pivotTimes[i];
+      for(int j=i+1;j<pivotCount;j++)
+      {
+         if(processed[j]||pivotIsHigh[j]!=clusterIsHigh) continue;
+         if(MathAbs(pivotPrices[j]-clusterPrice)<=tolPts)
+         { clusterPrice=(clusterPrice*touches+pivotPrices[j])/(touches+1.0); touches++; processed[j]=true;
+           if(pivotTimes[j]<firstTime) firstTime=pivotTimes[j]; if(pivotTimes[j]>lastTime) lastTime=pivotTimes[j]; }
+      }
+      processed[i]=true;
+      if(touches<SR_MinTouches) continue;
+      bool hasReaction=false;
+      int barOfCluster=iBarShift(_Symbol,SR_Timeframe,firstTime,false);
+      int scanFwd=MathMin(20,barOfCluster-1);
+      for(int s=barOfCluster;s>=MathMax(0,barOfCluster-scanFwd);s--)
+      { double rH=iHigh(_Symbol,SR_Timeframe,s), rL=iLow(_Symbol,SR_Timeframe,s);
+        if(clusterIsHigh&&(clusterPrice-rL)>=minReact){hasReaction=true;break;}
+        if(!clusterIsHigh&&(rH-clusterPrice)>=minReact){hasReaction=true;break;} }
+      if(!hasReaction) continue;
+
+      // Filtro adicional: verificar que el nivel NO fue roto recientemente
+      // Si el precio cruzó el nivel en las últimas 20 barras H1, ya no es valido
+      double currentBidCheck = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      bool levelStillValid = true;
+      int recentBars = MathMin(20, barOfCluster - 1);
+      for(int r = 1; r <= recentBars; r++)
+      {
+         double rClose = iClose(_Symbol, SR_Timeframe, r);
+         double rOpen  = iOpen(_Symbol,  SR_Timeframe, r);
+         // Si una vela reciente cerró claramente al otro lado del nivel, fue roto
+         if(clusterIsHigh && rClose > clusterPrice + tolPts * 2.0)
+         { levelStillValid = false; break; }
+         if(!clusterIsHigh && rClose < clusterPrice - tolPts * 2.0)
+         { levelStillValid = false; break; }
+      }
+      if(!levelStillValid) continue;
+
+      int sz=ArraySize(g_srLevels); ArrayResize(g_srLevels,sz+1);
+      g_srLevels[sz].price=clusterPrice; g_srLevels[sz].touches=touches;
+      g_srLevels[sz].isResistance=clusterIsHigh; g_srLevels[sz].firstTime=firstTime;
+      g_srLevels[sz].lastTime=lastTime; g_srTotal++;
+   }
+}
+
+void DrawSRLevels()
+{
+   ObjectsDeleteAll(0,SR_AllLinesPrefix);
+   for(int i=0;i<g_srTotal;i++)
+   {
+      string name=SR_AllLinesPrefix+IntegerToString(i);
+      color col=g_srLevels[i].isResistance?SR_ResistanceColor:SR_SupportColor;
+      ObjectCreate(0,name,OBJ_HLINE,0,0,g_srLevels[i].price);
+      ObjectSetInteger(0,name,OBJPROP_COLOR,col); ObjectSetInteger(0,name,OBJPROP_WIDTH,1);
+      ObjectSetInteger(0,name,OBJPROP_STYLE,STYLE_DOT); ObjectSetInteger(0,name,OBJPROP_BACK,true);
+      ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
+      ObjectSetString(0,name,OBJPROP_TOOLTIP,StringFormat("[%s] %.*f | Toques:%d",
+         g_srLevels[i].isResistance?"R":"S",_Digits,g_srLevels[i].price,g_srLevels[i].touches));
+   }
+}
+
+void UpdateSRModule()
+{
+   if(!UseSRRetroceso){ ObjectDelete(0,SR_ActiveLineName); ObjectDelete(0,SR_ActiveLabelName); g_srSignalActive=false; g_srRetrocesoActive=false; return; }
+   double bid=SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   if(bid<=0||g_srTotal==0){ ObjectDelete(0,SR_ActiveLineName); ObjectDelete(0,SR_ActiveLabelName); g_srSignalActive=false; g_srRetrocesoActive=false; return; }
+
+   g_srRetrocesoActive=DetectRetroceso();
+   double entryTol=SR_EntryTolerancePts;
+   double anticipPts=SR_AnticipationPts;
+
+   // Invalidar nivel fijado si fue roto o timeout
+   if(g_srLevelFixed&&g_srFixedPrice>0)
+   {
+      bool levelBroken=false;
+      double spikeTh=GetSpikeThreshold();
+      if(g_srFixedIsSell)
+      { if(bid>g_srFixedPrice+entryTol*2.0) levelBroken=true;
+        double m1Drop=iOpen(_Symbol,PERIOD_M1,1)-iClose(_Symbol,PERIOD_M1,1);
+        if(m1Drop>=spikeTh*1.5) levelBroken=true; }
+      else
+      { if(bid<g_srFixedPrice-entryTol*2.0) levelBroken=true;
+        double m1Rise=iClose(_Symbol,PERIOD_M1,1)-iOpen(_Symbol,PERIOD_M1,1);
+        if(m1Rise>=spikeTh*1.5) levelBroken=true; }
+      if(!levelBroken&&g_srReachedTime==0&&g_srSignalTime>0&&(TimeCurrent()-g_srSignalTime)>600)
+         levelBroken=true;
+      if(levelBroken)
+      { g_srLevelFixed=false; g_srFixedPrice=0.0; g_srPriceReached=false;
+        g_srReachedTime=0; g_srSignalTime=0; g_srSignalActive=false;
+        ObjectDelete(0,SR_ActiveLineName); ObjectDelete(0,SR_ActiveLabelName); }
+   }
+
+   // Fijar nivel si hay retroceso y no hay nivel fijado
+   if(!g_srLevelFixed&&g_srRetrocesoActive)
+   {
+      string sym=_Symbol; StringToUpper(sym);
+      bool isCrash=(StringFind(sym,"CRASH")>=0||StringFind(sym,"CR")>=0);
+      double bestPrice=0.0; int bestIdx=-1; double bestDist=DBL_MAX;
+      for(int i=0;i<g_srTotal;i++)
+      {
+         double lvl=g_srLevels[i].price; bool isRes=g_srLevels[i].isResistance; double dist;
+         if(isCrash){ if(!isRes||lvl<=bid) continue; dist=lvl-bid; }
+         else       { if(isRes||lvl>=bid)  continue; dist=bid-lvl; }
+         if(dist<bestDist){ bestDist=dist; bestPrice=lvl; bestIdx=i; }
+      }
+      if(bestIdx>=0)
+      { g_srFixedPrice=g_srLevels[bestIdx].price; g_srFixedIsSell=g_srLevels[bestIdx].isResistance;
+        g_srFixedTouches=g_srLevels[bestIdx].touches; g_srLevelFixed=true;
+        g_srPriceReached=false; g_srReachedTime=0; g_srSignalTime=TimeCurrent();
+        g_srSignalPrice=g_srFixedPrice; g_srSignalIsSell=g_srFixedIsSell; }
+   }
+
+   if(!g_srLevelFixed){ g_srSignalActive=false; return; }
+
+   // Dibujar linea fijada
+   double activePrice=g_srFixedPrice; bool activeIsRes=g_srFixedIsSell;
+   color activeCol=activeIsRes?SR_ResistanceColor:SR_SupportColor;
+   string activeType=activeIsRes?"RESISTENCIA":"SOPORTE";
+   string tradeDir=activeIsRes?"SELL":"BUY";
+   double distToLevel=MathAbs(bid-activePrice);
+
+   if(ObjectFind(0,SR_ActiveLineName)<0)
+   { ObjectCreate(0,SR_ActiveLineName,OBJ_HLINE,0,0,activePrice);
+     ObjectSetInteger(0,SR_ActiveLineName,OBJPROP_COLOR,activeCol);
+     ObjectSetInteger(0,SR_ActiveLineName,OBJPROP_WIDTH,SR_LineWidth+1);
+     ObjectSetInteger(0,SR_ActiveLineName,OBJPROP_STYLE,STYLE_SOLID);
+     ObjectSetInteger(0,SR_ActiveLineName,OBJPROP_BACK,false);
+     ObjectSetInteger(0,SR_ActiveLineName,OBJPROP_SELECTABLE,false); }
+   else
+   { ObjectSetInteger(0,SR_ActiveLineName,OBJPROP_COLOR,activeCol);
+     ObjectSetInteger(0,SR_ActiveLineName,OBJPROP_WIDTH,SR_LineWidth+1); }
+   ObjectSetString(0,SR_ActiveLineName,OBJPROP_TOOLTIP,StringFormat("[%s] %.*f | Toques:%d | %s",activeType,_Digits,activePrice,g_srFixedTouches,tradeDir));
+
+   if(SR_ShowLabel)
+   { string stateTag=g_srPriceReached?"EN NIVEL":StringFormat("Dist:%.1f",distToLevel);
+     if(ObjectFind(0,SR_ActiveLabelName)<0)
+     { ObjectCreate(0,SR_ActiveLabelName,OBJ_TEXT,0,TimeCurrent(),activePrice);
+       ObjectSetInteger(0,SR_ActiveLabelName,OBJPROP_COLOR,activeCol);
+       ObjectSetInteger(0,SR_ActiveLabelName,OBJPROP_FONTSIZE,9);
+       ObjectSetInteger(0,SR_ActiveLabelName,OBJPROP_SELECTABLE,false);
+       ObjectSetInteger(0,SR_ActiveLabelName,OBJPROP_ANCHOR,ANCHOR_LEFT_LOWER); }
+     else ObjectMove(0,SR_ActiveLabelName,0,TimeCurrent(),activePrice);
+     ObjectSetString(0,SR_ActiveLabelName,OBJPROP_TEXT,StringFormat("  %s %.*f [%d toques] -> %s | %s",activeType,_Digits,activePrice,g_srFixedTouches,tradeDir,stateTag)); }
+
+   // Zona de entrada con anticipacion
+   bool inEntryZone=false;
+   if(activeIsRes)
+   { double zFloor=activePrice-(anticipPts>0?anticipPts:entryTol); inEntryZone=(bid>=zFloor&&bid<=activePrice+entryTol); }
+   else
+   { double zCeil=activePrice+(anticipPts>0?anticipPts:entryTol); inEntryZone=(bid>=activePrice-entryTol&&bid<=zCeil); }
+
+   if(inEntryZone&&!g_srPriceReached){ g_srPriceReached=true; g_srReachedTime=TimeCurrent(); g_srReachedBid=bid; }
+
+   // Liberar si se alejo
+   if(!inEntryZone&&g_srPriceReached)
+   { double clearDist=entryTol*1.5;
+     if(activeIsRes&&bid<activePrice-clearDist){ g_srPriceReached=false; g_srReachedTime=0; }
+     if(!activeIsRes&&bid>activePrice+clearDist){ g_srPriceReached=false; g_srReachedTime=0; } }
+
+   // Confirmar señal — anticipacion del spike por acumulacion
+   // La logica correcta para Crash/Boom es entrar ANTES del spike:
+   // Crash/SELL: precio acumulando velas verdes subiendo hacia resistencia
+   // Boom/BUY:   precio acumulando velas rojas  bajando hacia soporte
+   // Se confirma cuando hay acumulacion activa Y el precio esta en la zona del nivel
+   g_srSignalActive=false;
+   if(g_srPriceReached&&SR_EnableTradeOnSR)
+   {
+      double spikeTh=GetSpikeThreshold();
+      bool confirmCandle=false;
+
+      // Contar velas de acumulacion hacia el nivel (barra 1 en adelante)
+      int accumCount=0;
+      int totalM1=iBars(_Symbol,PERIOD_M1);
+      int scanLimit=MathMin(20,totalM1-2);
+
+      if(activeIsRes)
+      {
+         // Crash/SELL: acumulacion = velas verdes subiendo hacia resistencia
+         // Barra 0 actual: debe estar subiendo (bid >= apertura)
+         double m1O0=iOpen(_Symbol,PERIOD_M1,0);
+         bool bar0Rising=(m1O0>0 && bid>=m1O0);
+         // Contar velas verdes cerradas consecutivas
+         for(int i=1;i<=scanLimit;i++)
+         {
+            double o=iOpen(_Symbol,PERIOD_M1,i), c=iClose(_Symbol,PERIOD_M1,i);
+            double l=iLow(_Symbol,PERIOD_M1,i);
+            if(c>=o && (o-l)<spikeTh) accumCount++;
+            else break;
+         }
+         // Confirma si hay acumulacion activa subiendo hacia la resistencia
+         confirmCandle = bar0Rising && (accumCount>=4);
+      }
+      else
+      {
+         // Boom/BUY: acumulacion = velas rojas bajando hacia soporte
+         // Barra 0 actual: debe estar bajando o neutra
+         double m1O0=iOpen(_Symbol,PERIOD_M1,0);
+         bool bar0Falling=(m1O0>0 && bid<=m1O0);
+         // Contar velas rojas cerradas consecutivas
+         for(int i=1;i<=scanLimit;i++)
+         {
+            double o=iOpen(_Symbol,PERIOD_M1,i), c=iClose(_Symbol,PERIOD_M1,i);
+            double h=iHigh(_Symbol,PERIOD_M1,i);
+            if(c<o && (h-o)<spikeTh) accumCount++;
+            else break;
+         }
+         // Confirma si hay acumulacion activa bajando hacia el soporte
+         confirmCandle = bar0Falling && (accumCount>=4);
+      }
+
+      if(confirmCandle)
+      { g_srSignalActive=true; g_srSignalPrice=activePrice; g_srSignalIsSell=activeIsRes;
+        g_srSignalReason=StringFormat("%s %.*f [%d toques] acum %dv anticipando spike",
+                                      activeType,_Digits,activePrice,g_srFixedTouches,accumCount); }
    }
 }
 //+------------------------------------------------------------------+

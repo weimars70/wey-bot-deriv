@@ -390,6 +390,8 @@
           :ob-epoch="currentEvaluation?.activeOrderBlock?.epoch || 0"
           :active-trade="activeTradeForSelected"
           :gaps="currentEvaluation?.gaps || []"
+          :decision-sr="currentEvaluation?.decisionSR || null"
+          :sr-levels15d="currentEvaluation?.srLevels15d || []"
         />
         <q-inner-loading :showing="loading && !currentEvaluation" color="primary" label="Cargando velas..." />
 
@@ -725,6 +727,30 @@
               <span class="level-value font-mono text-cyan-8 text-weight-bold">
                 {{ formatNum(evaluation.h1StructuralPrice) }}
               </span>
+            </div>
+
+            <!-- Soporte / Resistencia 15 Días (Decisión) -->
+            <div
+              v-if="evaluation.decisionSR"
+              class="q-pa-xs rounded-borders q-mt-xs"
+              :class="evaluation.decisionSR.type === 'SUPPORT' ? 'bg-teal-1 text-teal-10' : 'bg-pink-1 text-pink-10'"
+            >
+              <div class="row items-center justify-between">
+                <span class="text-caption text-weight-bold">
+                  {{ evaluation.decisionSR.type === 'SUPPORT' ? '🛡️ Soporte 15D (Decisión):' : '🧱 Resistencia 15D (Decisión):' }}
+                </span>
+                <span class="font-mono text-weight-bolder">
+                  {{ formatNum(evaluation.decisionSR.price) }}
+                </span>
+              </div>
+              <div class="row items-center justify-between text-caption q-mt-xs">
+                <span>{{ evaluation.decisionSR.touches }} toques · hace {{ evaluation.decisionSR.daysAgo }}d</span>
+                <q-badge
+                  dense
+                  :color="evaluation.decisionSR.inZone ? 'positive' : (evaluation.isInRetracement ? 'amber-8' : 'grey-6')"
+                  :label="evaluation.decisionSR.inZone ? 'EN ZONA S/R' : (evaluation.isInRetracement ? 'EN RETROCESO' : `${formatNum(evaluation.decisionSR.distToPrice)} pts`)"
+                />
+              </div>
             </div>
 
             <div class="level-row row items-center justify-between text-caption text-slate-400">

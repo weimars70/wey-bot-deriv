@@ -29,6 +29,19 @@
           {{ isBoom ? 'Soporte H1:' : 'Estructural H1:' }} {{ formatNum(h1StructuralPrice) }}
         </q-badge>
 
+        <!-- Soporte / Resistencia 15 Días (Decisión) -->
+        <q-badge
+          v-if="decisionSr && decisionSr.price"
+          :color="decisionSr.type === 'SUPPORT' ? 'teal-1' : 'pink-1'"
+          :text-color="decisionSr.type === 'SUPPORT' ? 'teal-10' : 'pink-10'"
+          class="legend-pill font-mono text-weight-bold"
+        >
+          <span class="legend-dot" :class="decisionSr.type === 'SUPPORT' ? 'bg-teal-7' : 'bg-pink-7'"></span>
+          {{ decisionSr.type === 'SUPPORT' ? '🛡️ Soporte 15D:' : '🧱 Resistencia 15D:' }} {{ formatNum(decisionSr.price) }}
+          <span class="q-ml-xs text-caption">({{ decisionSr.touches }}x · {{ decisionSr.daysAgo }}d)</span>
+          <q-tooltip>Nivel S/R de hasta 15 días considerado para la decisión ({{ decisionSr.timeStr }})</q-tooltip>
+        </q-badge>
+
         <!-- Puntos Order Block (OB) -->
         <template v-if="obMid50 && obMid50 > 0">
           <q-badge :color="isBoom ? 'emerald-1' : 'amber-1'" :text-color="isBoom ? 'emerald-10' : 'amber-10'" class="legend-pill font-mono" title="Mean Threshold / Punto de Mitigación Institucional">
@@ -210,6 +223,8 @@ const props = defineProps({
   obEpoch: { type: Number, default: 0 },
   activeTrade: { type: Object, default: null },
   gaps: { type: Array, default: () => [] },
+  decisionSr: { type: Object, default: null },
+  srLevels15d: { type: Array, default: () => [] },
 });
 
 const isBoom = computed(() => {
@@ -470,6 +485,32 @@ function updatePriceLines() {
 
   // 6. Nivel Estructural H1 (Cian)
   addLine(props.h1StructuralPrice, '#0891b2', 2, LineStyle.Dotted, boom ? 'Soporte H1' : 'Estructural H1');
+
+  // 6.1 Soporte / Resistencia 15 Días considerado para la decisión (siempre etiquetado)
+  if (props.decisionSr && Number(props.decisionSr.price) > 0) {
+    const sr = props.decisionSr;
+    const isSupport = sr.type === 'SUPPORT';
+    const srColor = isSupport ? '#0d9488' : '#e11d48';
+    const srLabel = `${isSupport ? '🛡️ Soporte 15D' : '🧱 Resistencia 15D'} (${sr.touches}x · ${sr.daysAgo}d)`;
+    try {
+      priceLines.push(
+        candleSeries.createPriceLine({
+          price: Number(sr.price),
+          color: srColor,
+          lineWidth: 2,
+          lineStyle: LineStyle.Solid,
+          axisLabelVisible: true,
+          title: srLabel,
+        })
+      );
+      if (Number(sr.zoneLow) > 0 && Number(sr.zoneHigh) > 0) {
+        addLine(sr.zoneLow, srColor, 1, LineStyle.Dotted, '');
+        addLine(sr.zoneHigh, srColor, 1, LineStyle.Dotted, '');
+      }
+    } catch (e) {
+      console.warn('Error creating decisionSR price line:', e);
+    }
+  }
 
   // 7. Puntos Order Block (OB)
   if (props.obMid50 && props.obMid50 > 0) {
@@ -747,6 +788,8 @@ watch(
     props.entryLevel50,
     props.stopLossPrice,
     props.h1StructuralPrice,
+    props.decisionSr,
+    props.srLevels15d,
     props.obHigh,
     props.obMid50,
     props.obLow,
