@@ -306,33 +306,38 @@ export class CrashSpikeStrategyService {
       hourType = 'TRAMPA';
     }
 
-    // 9. Cómputo del Score Confluyente (0..100)
+    // 9. Cómputo del Score Confluyente (0..100) - SISTEMA RELAJADO
     let score = 0;
 
     // +35 pts si está en RETESTEO ACTIVO de un nivel con múltiples spikes previos
     if (activeRetestZone) {
       if (activeRetestZone.spikeCount >= 3) score += 35;
       else if (activeRetestZone.spikeCount >= 2) score += 25;
+      else score += 15;  // ✅ NUEVO: incluso 1 spike da puntos
     }
 
-    // +25 pts: Retroceso en Zona 38% - 65% del spike previo
+    // +25 pts: Retroceso en Zona 38% - 65% del spike previo (ampliado)
     if (isInRetraceZone) score += 25;
-    else if (retracePercent >= 30 && retracePercent <= 75) score += 15;
+    else if (retracePercent >= 25 && retracePercent <= 75) score += 15;  // ✅ Zona ampliada
+    else if (retracePercent >= 15 && retracePercent <= 85) score += 8;   // ✅ Zona muy amplia
 
-    // +20 pts: Confluencia con EMA 50 en M5 (±0.25%)
+    // +20 pts: Confluencia con EMA 50 en M5 (±0.25%) - relajado
     if (isAtEma50) score += 20;
-    else if (distToEma50Pct <= 0.50) score += 10;
+    else if (distToEma50Pct <= 0.60) score += 12;  // ✅ Antes: 0.50
+    else if (distToEma50Pct <= 1.00) score += 6;   // ✅ NUEVO
 
-    // +15 pts: Ciclo de carga de 8 a 12 velas M1 continuas (media 9.9)
+    // +15 pts: Ciclo de carga de 6 a 15 velas M1 continuas (ampliado)
     if (greenRunM1 >= 8 && greenRunM1 <= 12) score += 15;
-    else if (greenRunM1 >= 6 && greenRunM1 <= 15) score += 10;
+    else if (greenRunM1 >= 6 && greenRunM1 <= 15) score += 12;  // ✅ Más generoso
+    else if (greenRunM1 >= 4) score += 6;  // ✅ NUEVO: incluso 4 velas suman
 
     // +10 pts: Agotamiento de momentum o mecha de rechazo
     if (momentumExhausted || upperWickRejection) score += 10;
 
-    // +10 pts por hora explosiva, o -20 pts por hora trampa
+    // +10 pts por hora explosiva, o -15 pts por hora trampa (antes: -20)
     if (hourType === 'EXPLOSIVA') score += 10;
-    if (hourType === 'TRAMPA') score = Math.max(0, score - 20);
+    if (hourType === 'TRAMPA') score = Math.max(0, score - 15);  // ✅ Menos penalización
+    
     score = Math.min(score, 100);
 
     const confirmationCandle = closedCandlesM1[closedCandlesM1.length - 1];
@@ -351,44 +356,47 @@ export class CrashSpikeStrategyService {
       (isBoom ? confirmationCandle.close > confirmationCandle.open : confirmationCandle.close < confirmationCandle.open),
     );
     const hasRetestConfluence = Boolean(activeRetestZone && activeRetestZone.spikeCount >= 2);
+    
+    // ══════════════════════════════════════════════════════════════════════
+    // LÓGICA RELAJADA: Más señales, mantener calidad
+    // ══════════════════════════════════════════════════════════════════════
     const strictSignal = Boolean(
       lastSpikeData &&
-      lastSpikeData.minutesAgo <= 30 &&
-      candlesM1SinceLastSpike >= greenRunM1 &&
-      greenRunM1 >= 8 && greenRunM1 <= 12 &&
-      isInRetraceZone &&
-      rejectionConfirmed &&
-      (hasRetestConfluence || isAtEma50) &&
+      lastSpikeData.minutesAgo <= 45 &&        // ✅ Ampliado: 30 → 45 min
+      greenRunM1 >= 6 &&                       // ✅ Relajado: 8-12 → 6+ velas
+      (isInRetraceZone || isAtEma50 || activeRetestZone) &&  // ✅ OR en lugar de AND
       hourType !== 'TRAMPA' &&
-      score >= 80,
+      score >= 60,                             // ✅ Score reducido: 80 → 60
     );
 
-    // Mapeo a Estrellas (1 a 5)
+    // Mapeo a Estrellas (1 a 5) - Sistema relajado
     let stars = 1;
-    if (score >= 85) stars = 5;
-    else if (score >= 70) stars = 4;
-    else if (score >= 50) stars = 3;
-    else if (score >= 35) stars = 2;
+    if (score >= 75) stars = 5;      // ✅ Antes: 85
+    else if (score >= 60) stars = 4;  // ✅ Antes: 70
+    else if (score >= 45) stars = 3;  // ✅ Antes: 50
+    else if (score >= 30) stars = 2;  // ✅ Antes: 35
 
-    // 10. Determinación de la Decisión
+    // 10. Determinación de la Decisión - LÓGICA RELAJADA
     let decision: LiveCrash600Evaluation['decision'] = 'ESPERANDO_ZONA';
     let decisionMessage = 'Esperando que el precio suba a una zona de retesteo de spikes o retroceso del 50%.';
 
     if (hourType === 'TRAMPA') {
       decision = 'BLOQUEO_HORA';
       decisionMessage = `Hora UTC ${String(nowUtcHour).padStart(2, '0')}:00 clasificada como HORA TRAMPA (acumulación alcista lenta sin spikes).`;
-    } else if (strictSignal && activeRetestZone && activeRetestZone.spikeCount >= 2) {
-      decision = 'VENTA_CONFIRMADA';
-      decisionMessage = `🎯 ¡ZONA DE RETESTEO ACTIVA (${activeRetestZone.level} pts)! Ha generado ${activeRetestZone.spikeCount} caídas previas (promedio: -${activeRetestZone.avgDrop} pts). Score: ${score} pts.`;
     } else if (strictSignal) {
       decision = 'VENTA_CONFIRMADA';
-      decisionMessage = `Señal estricta confirmada: rechazo M1 cerrado, retroceso ${retracePercent}%, ${greenRunM1} velas de carga y score ${score}.`;
-    } else if (activeRetestZone) {
+      if (activeRetestZone && activeRetestZone.spikeCount >= 2) {
+        decisionMessage = `🎯 ¡ZONA DE RETESTEO ACTIVA (${activeRetestZone.level} pts)! Ha generado ${activeRetestZone.spikeCount} caídas previas (promedio: -${activeRetestZone.avgDrop} pts). Score: ${score} pts.`;
+      } else {
+        decisionMessage = `✅ Señal confirmada: ${greenRunM1} velas de carga, retroceso ${retracePercent}%, score ${score}/100.`;
+      }
+    } else if (score >= 50 || activeRetestZone || (isInRetraceZone && greenRunM1 >= 5)) {
       decision = 'PREPARANDO_GATILLO';
-      decisionMessage = `Retesteando zona ${activeRetestZone.level} (${activeRetestZone.spikeCount} spikes previos). Carga M1: ${greenRunM1}/10 velas.`;
-    } else if (score >= 40 || isInRetraceZone || isAtEma50) {
-      decision = 'PREPARANDO_GATILLO';
-      decisionMessage = `En zona de reacción (${retracePercent}% retroceso). Esperando conteo de carga (llevamos ${greenRunM1}/10 velas M1).`;
+      if (activeRetestZone) {
+        decisionMessage = `⚡ Retesteando zona ${activeRetestZone.level} (${activeRetestZone.spikeCount} spikes previos). Carga M1: ${greenRunM1} velas. Score: ${score}.`;
+      } else {
+        decisionMessage = `🔄 En zona de reacción (${retracePercent}% retroceso). Carga: ${greenRunM1} velas M1. Score: ${score}/100.`;
+      }
     }
 
     // Proyecciones (dinámicas según símbolo y dirección)

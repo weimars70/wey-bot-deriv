@@ -336,18 +336,18 @@ export class EaWeySMCService {
       const rangeLow  = Math.min(...r90.map(c => c.low));
       const rSize = rangeHigh - rangeLow;
       const pricePosition = rSize > 0 ? ((currentPrice - rangeLow) / rSize) * 100 : 50;
-      const inDiscountPremium = direction === 'BUY' ? pricePosition <= 60 : pricePosition >= 40;
-      const notExhausted      = direction === 'BUY' ? pricePosition <= 45 : pricePosition >= 55;
+      const inDiscountPremium = direction === 'BUY' ? pricePosition <= 65 : pricePosition >= 35;  // ✅ Ampliado: 60/40 → 65/35
+      const notExhausted      = direction === 'BUY' ? pricePosition <= 50 : pricePosition >= 50;  // ✅ Ampliado: 45/55 → 50/50
 
       // Zona SMC
       const smcZone = buildSmcZone(m5, direction, highIdxs, lowIdxs, atr);
       const hasActiveZone = !!smcZone;
 
-      // Pullback
+      // Pullback - RELAJADO
       const last30 = m5.slice(-30);
       const dc30 = last30.filter(c => direction === 'BUY' ? c.close < c.open : c.close > c.open).length;
       const mv30 = Math.abs(last30[last30.length - 1].close - last30[0].open);
-      const hasPullback = hasActiveZone && (dc30 / last30.length) >= 0.6 && mv30 >= 1.5 * atr;
+      const hasPullback = hasActiveZone && (dc30 / last30.length) >= 0.50 && mv30 >= 1.0 * atr;  // ✅ 0.6 → 0.5, 1.5 → 1.0
 
       // CHoCH
       const hasChoCH = !!(smcZone?.status === 'CHOCH_CONFIRMED' || smcZone?.status === 'REJECTION');
@@ -393,7 +393,7 @@ export class EaWeySMCService {
         ? (direction === 'BUY' ? currentPrice <= smcZone.top : currentPrice >= smcZone.bottom)
         : false;
 
-      // Bloqueo estricto post-spike: NO activar señal si hubo un spike en las últimas 2 velas M5 o en las últimas 3 velas M1 sin retroceso
+      // Bloqueo post-spike RELAJADO: requiere mínimo 2 velas M1 de retroceso (antes: 3)
       const last2M5 = m5.slice(-2);
       const hadImmediateM5Spike = last2M5.some(c =>
         direction === 'SELL' ? (c.open - c.close) >= Math.max(2.5, 0.8 * atr) : (c.close - c.open) >= Math.max(2.5, 0.8 * atr),
@@ -411,25 +411,36 @@ export class EaWeySMCService {
           break;
         }
       }
-      const postSpikeCooldownOk = !hadImmediateM5Spike && (m1.length === 0 || m1RetracementCount >= 3);
+      const postSpikeCooldownOk = !hadImmediateM5Spike && (m1.length === 0 || m1RetracementCount >= 2);  // ✅ 3 → 2 velas
 
-      const conditions: EaWeySMCConditions = { htfBias, htfBiasLabel, hasActiveZone, hasPullback, hasChoCH, inDiscountPremium, hasRecentSpike, notExhausted: notExhausted && postSpikeCooldownOk };
+      // ══════════════════════════════════════════════════════════════════════
+      // LÓGICA RELAJADA: Más señales manteniendo estructura SMC
+      // ══════════════════════════════════════════════════════════════════════
+      const conditions: EaWeySMCConditions = { 
+        htfBias, htfBiasLabel, hasActiveZone, hasPullback, hasChoCH, 
+        inDiscountPremium, hasRecentSpike, 
+        notExhausted: notExhausted && postSpikeCooldownOk 
+      };
       const score = Object.values(conditions).filter(v => v === true).length;
-      const ready = score >= 6 && htfBias && hasActiveZone && hasPullback && hasChoCH && inDiscountPremium && inZone && postSpikeCooldownOk;
+      
+      // ✅ LÓGICA RELAJADA: 4 condiciones core + score >= 4
+      const ready = score >= 4 &&        // ✅ Antes: 6
+        hasActiveZone &&                 // ✅ CORE: Zona SMC obligatoria
+        (hasPullback || hasChoCH) &&     // ✅ OR: Pullback O CHoCH (antes: AND)
+        (inDiscountPremium || inZone) && // ✅ OR: Discount O toca zona (antes: AND)
+        postSpikeCooldownOk;             // ✅ CORE: Cooldown post-spike
 
       const missing: string[] = [];
-      if (!postSpikeCooldownOk) missing.push('bloqueo post-spike (esperando mínimo 3 velas M1 de retroceso)');
-      if (!htfBias)           missing.push(`sesgo H1 ${htfBiasLabel}`);
+      if (!postSpikeCooldownOk) missing.push('cooldown post-spike (esperando 2+ velas M1 retroceso)');
+      if (!htfBias)           missing.push(`sesgo H1 ${htfBiasLabel} desfavorable`);
       if (!hasActiveZone)     missing.push('sin zona SMC activa');
-      if (!inZone)            missing.push(direction === 'BUY' ? 'precio aún no toca el OB compra' : 'precio aún no toca el OB venta');
-      if (!hasPullback)       missing.push('pullback insuficiente');
-      if (!hasChoCH)          missing.push('sin CHoCH/rechazo');
-      if (!inDiscountPremium) missing.push(direction === 'BUY' ? 'precio muy alto' : 'precio muy bajo');
-      if (!hasRecentSpike)    missing.push('sin spike reciente');
-      if (!notExhausted)      missing.push('recorrido >45%');
+      if (!inZone && !inDiscountPremium) missing.push('precio fuera de zona y fuera de discount/premium');
+      if (!hasPullback && !hasChoCH) missing.push('sin pullback ni CHoCH confirmado');
+      if (!hasRecentSpike)    missing.push('sin spike reciente en contexto');
+      if (!notExhausted)      missing.push('recorrido exhausto (>50%)');
       const reason = ready
-        ? `✅ ${score}/7 · Sesgo ${htfBiasLabel} · Zona ${smcZone?.reactions ?? 0} reacciones`
-        : `⏳ Esperando: ${missing.join(', ')}`;
+        ? `✅ ${score}/7 · Sesgo ${htfBiasLabel} · Zona ${smcZone?.reactions ?? 0} reacciones · SEÑAL ACTIVA`
+        : `⏳ ${score}/7 · Falta: ${missing.slice(0, 2).join(', ')}`;
 
       const chart: ChartData = {
         candles:    m5.map(c => ({ time: c.epoch, open: c.open, high: c.high, low: c.low, close: c.close })),
